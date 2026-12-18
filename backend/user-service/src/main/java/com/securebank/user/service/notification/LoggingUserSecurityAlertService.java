@@ -44,9 +44,9 @@ public class LoggingUserSecurityAlertService implements UserSecurityAlertService
       case LINK_DEVICE -> "New device linking requested";
       case TRUST_DEVICE -> "New device linked";
       case REVOKE_DEVICE -> "Linked device revoked";
-      case FREEZE_ACCOUNT -> "Account freeze requested";
-      case UNFREEZE_ACCOUNT -> "Account reactivated";
       case UPDATE_NOTIFICATION_PREFERENCES -> "Notification preferences updated";
+      case ADMIN_UPDATE_ROLE -> "Account role changed by bank staff";
+      case ADMIN_UPDATE_STATUS -> "Account status changed by bank staff";
     };
   }
 }

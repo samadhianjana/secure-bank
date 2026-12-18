@@ -20,21 +20,25 @@ spring:
     baseline-on-migrate: true
 
 securebank:
+  notification:
+    service-url: ${SECUREBANK_NOTIFICATION_SERVICE_URL:http://localhost:8088}
   user:
     cors:
       allowed-origins:
         - http://localhost:3000
         - http://localhost:5173
     otp:
+      # How long a staged change waits for the customer's authenticator code, and how many
+      # wrong codes burn the request.
       ttl: PT5M
       max-attempts: 5
-      # Local prototype only: set this to true only when you explicitly want the generated OTP
-      # echoed back in the challenge response for a browser-only demo.
-      expose-code: ${SECUREBANK_USER_OTP_EXPOSE_CODE:false}
     security:
       # Local prototype escape hatch only. Keep this false unless you explicitly want
       # header-less requests to impersonate the first seeded demo profile.
       allow-unauthenticated-demo-caller: ${SECUREBANK_USER_ALLOW_UNAUTHENTICATED_DEMO_CALLER:false}
+
+totp-service:
+  url: ${TOTP_SERVICE_URL:http://localhost:8082}
 
 jwt:
   secret: ${JWT_SECRET:dGhpc0lzQVZlcnlTZWN1cmVTZWNyZXRLZXlGb3JTZWN1cmVCYW5rSkdUVG9rZW5zMjAyNiE=}

@@ -1,14 +1,27 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Alert, Button, Card, Flex, Form, Input, InputNumber, Typography, theme } from 'antd';
-import type { AxiosError } from 'axios';
+import {
+  Alert,
+  Button,
+  Card,
+  Flex,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Typography,
+  theme,
+} from 'antd';
+import { SafetyCertificateOutlined } from '@ant-design/icons';
 import accountsService, { type Account } from '../../api/accountsService';
-import transferService from '../../api/transferService';
-import { DEMO_PRIMARY_ACCOUNT } from '../../mocks/demoCustomer';
-
+import accountSelection from '../../api/accountSelection';
+import transferService, { type TransferResponse } from '../../api/transferService';
+import { getApiErrorMessage } from '../../api/apiError';
+import BottomNav from '../../components/BottomNav';
+import { currencyOf, formatMoney } from '../../utils/currency';
 const { Text, Title } = Typography;
 
-const MOCK_FROM_ACCOUNT: Account = DEMO_PRIMARY_ACCOUNT;
+type Step = 'form' | 'review';
 
 interface TransferFormValues {
   to: string;
@@ -24,16 +37,32 @@ const TransferMoney: React.FC = () => {
   const { token } = theme.useToken();
   const navigate = useNavigate();
   const [form] = Form.useForm<TransferFormValues>();
-  const [fromAccount, setFromAccount] = useState<Account>(MOCK_FROM_ACCOUNT);
-  const [submitting, setSubmitting] = useState(false);
+  const [fromAccount, setFromAccount] = useState<Account | null>(null);
+  const [step, setStep] = useState<Step>('form');
+  const [quote, setQuote] = useState<TransferResponse | null>(null);
+  const [quoting, setQuoting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [totpOpen, setTotpOpen] = useState(false);
+  const [totpCode, setTotpCode] = useState('');
   const [error, setError] = useState<string | null>(null);
+  // Fixed by the account being debited; the customer only types the amount.
+  const accountCurrency = currencyOf(fromAccount);
+  // Stable per-attempt key so a network retry of the same quote request dedupes on the backend
+  // instead of creating a duplicate PENDING_CONFIRMATION row; reset whenever the user edits the form.
+  const idempotencyKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     accountsService
-      .getPrimaryAccount()
+      .getAccounts()
       .then((data) => {
-        if (!cancelled) setFromAccount(data);
+        if (!cancelled && data.length > 0) {
+          const selected =
+            data.find((account) => account.id === accountSelection.getSelectedAccountId()) ??
+            data[0];
+          accountSelection.setSelectedAccountId(selected.id);
+          setFromAccount(selected);
+        }
       })
       .catch(() => {
         // Endpoint not available yet - fall back to the placeholder shown above.
@@ -43,138 +72,288 @@ const TransferMoney: React.FC = () => {
     };
   }, []);
 
-  const handleFinish = async (values: TransferFormValues) => {
-    setSubmitting(true);
+  const handleQuote = async (values: TransferFormValues) => {
+    setQuoting(true);
     setError(null);
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current = crypto.randomUUID();
+    }
+    if (!fromAccount) {
+      setError('An active account is required to make a transfer.');
+      setQuoting(false);
+      return;
+    }
     try {
-      await transferService.createTransfer({
-        fromAccountId: fromAccount.id,
-        toAccount: values.to,
-        amount: values.amount,
-        note: values.note,
-      });
-      navigate('/dashboard');
+      const response = await transferService.quoteTransfer(
+        {
+          fromAccountId: fromAccount.id,
+          toAccount: values.to,
+          amount: values.amount,
+          note: values.note,
+        },
+        idempotencyKeyRef.current
+      );
+      setQuote(response);
+      setStep('review');
     } catch (err) {
-      const axiosError = err as AxiosError<{ message?: string }>;
       setError(
-        axiosError.response?.data?.message ??
-          'Unable to start this transfer right now. Please try again.'
+        getApiErrorMessage(err, 'Unable to start this transfer right now. Please try again.')
       );
     } finally {
-      setSubmitting(false);
+      setQuoting(false);
     }
+  };
+
+  const requestConfirmation = () => {
+    setError(null);
+    setTotpCode('');
+    setTotpOpen(true);
+  };
+
+  const handleConfirm = async () => {
+    if (!quote || totpCode.length !== 6) return;
+    setConfirming(true);
+    setError(null);
+    try {
+      const response = await transferService.confirmTransfer(quote.id, totpCode);
+      if (response.status !== 'COMPLETED') {
+        setError(
+          response.failureReason ?? 'This transfer could not be completed. Please try again.'
+        );
+        setQuote(response);
+        return;
+      }
+      setTotpOpen(false);
+      navigate('/dashboard');
+    } catch (err) {
+      setError(
+        getApiErrorMessage(err, 'Unable to confirm this transfer right now. Please try again.')
+      );
+    } finally {
+      setConfirming(false);
+    }
+  };
+
+  const handleBack = () => {
+    setStep('form');
+    setQuote(null);
+    setError(null);
+    idempotencyKeyRef.current = null;
   };
 
   return (
     <div style={{ minHeight: '100vh', background: token.colorBgLayout }}>
-      <div style={{ maxWidth: 480, margin: '0 auto', padding: '32px 20px 48px' }}>
+      <div style={{ maxWidth: 480, margin: '0 auto', padding: '32px 20px 112px' }}>
         <Title
           level={2}
           className="font-display"
           style={{ margin: 0, color: token.colorText, fontWeight: 600 }}
         >
-          Transfer money
+          {step === 'form' ? 'Transfer money' : 'Review transfer'}
         </Title>
         <Text style={{ display: 'block', marginTop: 8, color: token.colorTextSecondary }}>
-          Send funds between your own accounts or to another SecureBank customer.
+          {step === 'form'
+            ? 'Send funds between your own accounts or to another SecureBank customer.'
+            : 'Confirm the details below before we move the money.'}
         </Text>
 
         {error && <Alert type="error" message={error} showIcon style={{ marginTop: 24 }} />}
 
-        <Card
-          style={{
-            marginTop: 24,
-            boxShadow: '0 8px 24px rgba(11, 27, 43, 0.06)',
-          }}
-          styles={{ body: { padding: 24 } }}
-        >
-          <Form<TransferFormValues>
-            form={form}
-            layout="vertical"
-            colon={false}
-            requiredMark={false}
-            disabled={submitting}
-            onFinish={handleFinish}
-          >
-            <Form.Item label={fieldLabel('From', token.colorText)} style={{ marginBottom: 20 }}>
-              <div
-                style={{
-                  height: 44,
-                  display: 'flex',
-                  alignItems: 'center',
-                  padding: '0 12px',
-                  borderRadius: 8,
-                  border: `1px solid ${token.colorBorder}`,
-                  color: token.colorTextTertiary,
-                }}
+        {step === 'form' ? (
+          <>
+            <Card
+              style={{ marginTop: 24, boxShadow: '0 8px 24px rgba(11, 27, 43, 0.06)' }}
+              styles={{ body: { padding: 24 } }}
+            >
+              <Form<TransferFormValues>
+                form={form}
+                layout="vertical"
+                colon={false}
+                requiredMark={false}
+                disabled={quoting}
+                onFinish={handleQuote}
               >
-                {fromAccount.nickname} - {fromAccount.currency}{' '}
-                {new Intl.NumberFormat('en-US', { minimumFractionDigits: 2 }).format(
-                  fromAccount.balance
-                )}
-              </div>
-            </Form.Item>
+                <Form.Item label={fieldLabel('From', token.colorText)} style={{ marginBottom: 20 }}>
+                  <div
+                    style={{
+                      height: 44,
+                      display: 'flex',
+                      alignItems: 'center',
+                      padding: '0 12px',
+                      borderRadius: 8,
+                      border: `1px solid ${token.colorBorder}`,
+                      color: token.colorTextTertiary,
+                    }}
+                  >
+                    {fromAccount?.nickname || 'Account'} -{' '}
+                    {formatMoney(fromAccount?.balance || 0, accountCurrency)}
+                  </div>
+                </Form.Item>
 
-            <Form.Item
-              label={fieldLabel('To', token.colorText)}
-              name="to"
-              rules={[{ required: true, message: 'Please select or enter a recipient' }]}
+                <Form.Item
+                  label={fieldLabel('To', token.colorText)}
+                  name="to"
+                  rules={[{ required: true, message: 'Please select or enter a recipient' }]}
+                >
+                  <Input size="large" placeholder="Select recipient or enter account" />
+                </Form.Item>
+
+                <Form.Item
+                  label={fieldLabel('Amount', token.colorText)}
+                  name="amount"
+                  rules={[
+                    { required: true, message: 'Please enter an amount' },
+                    { type: 'number', min: 0.01, message: 'Amount must be greater than 0' },
+                  ]}
+                >
+                  <InputNumber<number>
+                    size="large"
+                    style={{ width: '100%' }}
+                    controls={false}
+                    min={0}
+                    addonBefore={accountCurrency}
+                    placeholder="0.00"
+                    precision={2}
+                  />
+                </Form.Item>
+
+                <Form.Item
+                  label={fieldLabel('Note (optional)', token.colorText)}
+                  name="note"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Input size="large" placeholder="e.g. Rent for July" />
+                </Form.Item>
+              </Form>
+            </Card>
+
+            <Button
+              type="primary"
+              size="large"
+              block
+              loading={quoting}
+              style={{ marginTop: 20, fontWeight: 600, height: 52 }}
+              onClick={() => form.submit()}
             >
-              <Input size="large" placeholder="Select recipient or enter account" />
-            </Form.Item>
+              Review transfer
+            </Button>
+          </>
+        ) : (
+          quote && (
+            <>
+              <Card
+                style={{ marginTop: 24, boxShadow: '0 8px 24px rgba(11, 27, 43, 0.06)' }}
+                styles={{ body: { padding: 24 } }}
+              >
+                <Flex vertical gap={16}>
+                  <SummaryRow
+                    label="From"
+                    value={fromAccount?.nickname || 'Account'}
+                    token={token}
+                  />
+                  <SummaryRow label="To" value={quote.toAccount} token={token} />
+                  <SummaryRow
+                    label="Amount"
+                    value={formatMoney(quote.amount, quote.currency)}
+                    token={token}
+                  />
+                  <SummaryRow
+                    label="Fee"
+                    value={formatMoney(quote.fee, quote.currency)}
+                    token={token}
+                  />
+                  <SummaryRow
+                    label="Total debit"
+                    value={formatMoney(quote.totalDebit, quote.currency)}
+                    token={token}
+                    emphasize
+                  />
+                  {quote.note && <SummaryRow label="Note" value={quote.note} token={token} />}
+                </Flex>
+              </Card>
 
-            <Form.Item
-              label={fieldLabel('Amount', token.colorText)}
-              name="amount"
-              rules={[
-                { required: true, message: 'Please enter an amount' },
-                { type: 'number', min: 0.01, message: 'Amount must be greater than 0' },
-              ]}
-            >
-              <InputNumber<number>
-                size="large"
-                style={{ width: '100%' }}
-                controls={false}
-                min={0}
-                placeholder="LKR 0.00"
-                formatter={(value) => (value === undefined || value === null ? '' : `LKR ${value}`)}
-                parser={(value) => {
-                  const numeric = Number((value ?? '').replace(/[^0-9.]/g, ''));
-                  return Number.isNaN(numeric) ? 0 : numeric;
-                }}
-              />
-            </Form.Item>
+              <Flex gap={12} style={{ marginTop: 20 }}>
+                <Button
+                  size="large"
+                  block
+                  disabled={confirming}
+                  style={{ fontWeight: 600, height: 52 }}
+                  onClick={handleBack}
+                >
+                  Back
+                </Button>
+                <Button
+                  type="primary"
+                  size="large"
+                  block
+                  loading={confirming}
+                  style={{ fontWeight: 600, height: 52 }}
+                  onClick={requestConfirmation}
+                >
+                  Confirm transfer
+                </Button>
+              </Flex>
+            </>
+          )
+        )}
 
-            <Form.Item
-              label={fieldLabel('Note (optional)', token.colorText)}
-              name="note"
-              style={{ marginBottom: 0 }}
-            >
-              <Input size="large" placeholder="e.g. Rent for July" />
-            </Form.Item>
-          </Form>
-        </Card>
-
-        <Flex justify="space-between" align="center" style={{ margin: '20px 4px' }}>
-          <Text style={{ color: token.colorTextSecondary, fontSize: 14 }}>Transfer fee</Text>
-          <Text style={{ color: token.colorPrimary, fontSize: 14, fontWeight: 500 }}>
-            {fromAccount.currency} 0.00 - Instant
-          </Text>
-        </Flex>
-
-        <Button
-          type="primary"
-          size="large"
-          block
-          loading={submitting}
-          style={{ fontWeight: 600, height: 52 }}
-          onClick={() => form.submit()}
+        <Modal
+          open={totpOpen}
+          title="Verify this transfer"
+          footer={null}
+          onCancel={() => !confirming && setTotpOpen(false)}
+          destroyOnClose
         >
-          Review transfer
-        </Button>
+          <Alert
+            type="warning"
+            showIcon
+            icon={<SafetyCertificateOutlined />}
+            message="Authenticator code required"
+            description="No money will move until the current six-digit code is verified."
+            style={{ marginBottom: 20 }}
+          />
+          {error && <Alert type="error" message={error} showIcon style={{ marginBottom: 16 }} />}
+          <Flex vertical gap={16} align="center">
+            <Input.OTP length={6} value={totpCode} onChange={setTotpCode} size="large" />
+            <Button
+              type="primary"
+              size="large"
+              block
+              loading={confirming}
+              disabled={totpCode.length !== 6}
+              onClick={() => void handleConfirm()}
+            >
+              Verify and transfer
+            </Button>
+          </Flex>
+        </Modal>
       </div>
+
+      <BottomNav />
     </div>
   );
 };
+
+interface SummaryRowProps {
+  label: string;
+  value: string;
+  token: ReturnType<typeof theme.useToken>['token'];
+  emphasize?: boolean;
+}
+
+const SummaryRow: React.FC<SummaryRowProps> = ({ label, value, token, emphasize }) => (
+  <Flex justify="space-between" align="center">
+    <Text style={{ color: token.colorTextSecondary, fontSize: 14 }}>{label}</Text>
+    <Text
+      style={{
+        color: emphasize ? token.colorPrimary : token.colorText,
+        fontSize: emphasize ? 16 : 14,
+        fontWeight: emphasize ? 700 : 500,
+      }}
+    >
+      {value}
+    </Text>
+  </Flex>
+);
 
 export default TransferMoney;

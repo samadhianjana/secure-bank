@@ -2,8 +2,22 @@ package com.securebank.user.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.securebank.user.client.TotpClient;
 import com.securebank.user.config.UserServiceProperties;
-import com.securebank.user.dto.*;
+import com.securebank.user.dto.AdminRoleChangePayload;
+import com.securebank.user.dto.AdminStatusChangePayload;
+import com.securebank.user.dto.ConfirmChangeRequest;
+import com.securebank.user.dto.DeviceActionRequest;
+import com.securebank.user.dto.DeviceLinkRequest;
+import com.securebank.user.dto.NotificationPreferencesResponse;
+import com.securebank.user.dto.NotificationPreferencesUpdateRequest;
+import com.securebank.user.dto.OtpChallengeResponse;
+import com.securebank.user.dto.ProfileUpdateRequest;
+import com.securebank.user.dto.ProvisionProfileRequest;
+import com.securebank.user.dto.RoleUpdateRequest;
+import com.securebank.user.dto.StatusUpdateRequest;
+import com.securebank.user.dto.UserDeviceResponse;
+import com.securebank.user.dto.UserProfileResponse;
 import com.securebank.user.entity.PendingUserChange;
 import com.securebank.user.entity.UserDevice;
 import com.securebank.user.entity.UserProfile;
@@ -17,13 +31,11 @@ import com.securebank.user.security.AccessDeniedException;
 import com.securebank.user.security.CallerIdentity;
 import com.securebank.user.service.notification.UserSecurityAlertService;
 import jakarta.persistence.EntityNotFoundException;
-import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -31,24 +43,26 @@ import org.springframework.transaction.annotation.Transactional;
  * Profile management (FR-07) and role administration (FR-08).
  *
  * <p>Every self-service mutation is staged as a {@link PendingUserChange} and only applied once the
- * customer confirms it with a one-time code, so a hijacked session alone cannot alter contact
- * details or linked devices.
+ * customer confirms it with the current code from their authenticator app (TOTP), so a hijacked
+ * session alone cannot alter contact details or linked devices.
  */
 @Service
 @RequiredArgsConstructor
 public class UserService {
 
-  private static final SecureRandom OTP_RANDOM = new SecureRandom();
-  private static final int OTP_BOUND = 1_000_000;
   private static final int MAX_TRUSTED_DEVICES = 3;
+  /** Shown instead of a masked phone number now that codes come from the authenticator app. */
+  private static final String TOTP_DELIVERY_TARGET = "Authenticator app";
+  private static final String TOTP_CHALLENGE_MESSAGE =
+    "Enter the current six digit code from your authenticator app to confirm this change.";
 
   private final UserProfileRepository userProfileRepository;
   private final UserDeviceRepository userDeviceRepository;
   private final PendingUserChangeRepository pendingUserChangeRepository;
   private final ObjectMapper objectMapper;
-  private final PasswordEncoder otpEncoder;
   private final UserServiceProperties properties;
   private final UserSecurityAlertService userSecurityAlertService;
+  private final TotpClient totpClient;
 
   // --------------------------------------------------------------------
   // Self-service profile (FR-07)
@@ -57,6 +71,31 @@ public class UserService {
   @Transactional(readOnly = true)
   public UserProfileResponse getProfile(CallerIdentity caller) {
     return toProfileResponse(findUser(caller.userId()));
+  }
+
+  /**
+   * Creates the profile for a customer auth-service has just registered, so their very first
+   * sign-in reads a real row rather than nothing. Idempotent: if the profile already exists it is
+   * returned untouched, because the customer's own edits must outrank a replayed provisioning call.
+   */
+  @Transactional
+  public UserProfileResponse provisionProfile(ProvisionProfileRequest request) {
+    return toProfileResponse(
+      userProfileRepository.findById(request.id()).orElseGet(() ->
+        userProfileRepository.save(
+          UserProfile.builder()
+            .id(request.id())
+            .fullName(request.fullName())
+            .email(request.email())
+            .phoneNumber(request.phoneNumber())
+            .role(request.role())
+            .status(request.status())
+            // KYC has not been reviewed yet at registration time.
+            .idVerified(request.status() == UserStatus.ACTIVE)
+            .build()
+        )
+      )
+    );
   }
 
   @Transactional
@@ -110,27 +149,6 @@ public class UserService {
     return createChallenge(profile, ChangeRequestType.REVOKE_DEVICE, request);
   }
 
-  @Transactional
-  public OtpChallengeResponse requestAccountFreeze(
-    CallerIdentity caller,
-    FreezeAccountRequest request
-  ) {
-    UserProfile profile = findUser(caller.userId());
-    if (profile.isFrozen()) {
-      throw new ConflictException("Account is already frozen");
-    }
-    return createChallenge(profile, ChangeRequestType.FREEZE_ACCOUNT, request);
-  }
-
-  @Transactional
-  public OtpChallengeResponse requestAccountUnfreeze(CallerIdentity caller) {
-    UserProfile profile = findUser(caller.userId());
-    if (!profile.isFrozen()) {
-      throw new ConflictException("Account is not frozen");
-    }
-    return createChallenge(profile, ChangeRequestType.UNFREEZE_ACCOUNT, null);
-  }
-
   /**
    * Applies a staged change once its one-time code checks out.
    *
@@ -146,8 +164,12 @@ public class UserService {
     PendingUserChange change = pendingUserChangeRepository
       .findByIdAndUserProfileId(changeRequestId, caller.userId())
       .orElseThrow(() -> new EntityNotFoundException("Change request not found"));
+    if (isAdminChange(change.getType())) {
+      // Administrative changes have their own confirm endpoint with staff checks.
+      throw new EntityNotFoundException("Change request not found");
+    }
 
-    verifyOtp(change, request.otpCode());
+    verifyTotp(change, request.otpCode());
 
     UserProfile profile = findUser(change.getUserProfileId());
     applyChange(profile, change);
@@ -204,43 +226,148 @@ public class UserService {
   ) {
     caller.requireAnyRole(Role.ADMIN, Role.BANK_OFFICER);
     UserProfile profile = findUser(userId);
-    applyStatus(profile, request.status(), "Set to " + request.status() + " by " + caller.role());
+    applyUserStatus(profile, request.status());
     return toProfileResponse(userProfileRepository.save(profile));
   }
 
+  /**
+   * Stages a role change behind an OTP sent to the administrator performing it (FR-04: TOTP/OTP on
+   * high-risk actions). The change only lands via {@link #confirmAdminChange}.
+   */
+  @Transactional
+  public OtpChallengeResponse requestRoleChange(
+    CallerIdentity caller,
+    UUID userId,
+    RoleUpdateRequest request
+  ) {
+    caller.requireAnyRole(Role.ADMIN);
+    if (caller.is(userId)) {
+      throw new AccessDeniedException("An administrator cannot change their own role");
+    }
+    UserProfile target = findUser(userId);
+    UserProfile staffProfile = findUser(caller.userId());
+    return createChallenge(
+      staffProfile,
+      ChangeRequestType.ADMIN_UPDATE_ROLE,
+      new AdminRoleChangePayload(target.getId(), request.role())
+    );
+  }
+
+  /** Stages an account status change (hold, suspend, reactivate) behind an OTP for the caller. */
+  @Transactional
+  public OtpChallengeResponse requestStatusChange(
+    CallerIdentity caller,
+    UUID userId,
+    StatusUpdateRequest request
+  ) {
+    caller.requireAnyRole(Role.ADMIN, Role.BANK_OFFICER);
+    UserProfile target = findUser(userId);
+    UserProfile staffProfile = findUser(caller.userId());
+    return createChallenge(
+      staffProfile,
+      ChangeRequestType.ADMIN_UPDATE_STATUS,
+      new AdminStatusChangePayload(target.getId(), request.status())
+    );
+  }
+
+  /**
+   * Applies a staged administrative change once the staff member's one-time code checks out. The
+   * role checks run again here through {@link #updateRole}/{@link #updateStatus}, so a demoted
+   * caller cannot land a change staged while they still held the role.
+   */
+  @Transactional(noRollbackFor = OtpVerificationException.class)
+  public UserProfileResponse confirmAdminChange(
+    CallerIdentity caller,
+    UUID changeRequestId,
+    ConfirmChangeRequest request
+  ) {
+    PendingUserChange change = pendingUserChangeRepository
+      .findByIdAndUserProfileId(changeRequestId, caller.userId())
+      .orElseThrow(() -> new EntityNotFoundException("Change request not found"));
+    if (!isAdminChange(change.getType())) {
+      throw new EntityNotFoundException("Change request not found");
+    }
+
+    verifyTotp(change, request.otpCode());
+
+    UserProfileResponse target;
+    try {
+      target = switch (change.getType()) {
+        case ADMIN_UPDATE_ROLE -> {
+          AdminRoleChangePayload payload = objectMapper.readValue(
+            change.getPayloadJson(),
+            AdminRoleChangePayload.class
+          );
+          yield updateRole(caller, payload.targetUserId(), new RoleUpdateRequest(payload.role()));
+        }
+        case ADMIN_UPDATE_STATUS -> {
+          AdminStatusChangePayload payload = objectMapper.readValue(
+            change.getPayloadJson(),
+            AdminStatusChangePayload.class
+          );
+          yield updateStatus(
+            caller,
+            payload.targetUserId(),
+            new StatusUpdateRequest(payload.status())
+          );
+        }
+        default -> throw new EntityNotFoundException("Change request not found");
+      };
+    } catch (JsonProcessingException exception) {
+      throw new IllegalStateException("Unable to read pending change payload", exception);
+    }
+
+    change.setConfirmed(true);
+    change.setConfirmedAt(Instant.now());
+    pendingUserChangeRepository.save(change);
+    userSecurityAlertService.sendCriticalChangeAlert(
+      findUser(target.id()),
+      change.getType(),
+      describeConfirmedChange(findUser(caller.userId()), change.getType())
+    );
+    return target;
+  }
+
+  private boolean isAdminChange(ChangeRequestType type) {
+    return (
+      type == ChangeRequestType.ADMIN_UPDATE_ROLE || type == ChangeRequestType.ADMIN_UPDATE_STATUS
+    );
+  }
+
   // --------------------------------------------------------------------
-  // OTP challenge handling
+  // TOTP challenge handling
   // --------------------------------------------------------------------
 
+  /**
+   * Stages the change. Nothing is sent anywhere: the code is produced by the authenticator app the
+   * customer already enrolled, so there is no secret for this service to generate or store.
+   */
   private OtpChallengeResponse createChallenge(
     UserProfile profile,
     ChangeRequestType type,
     Object payload
   ) {
-    String code = generateOtpCode();
+    Instant expiresAt = Instant.now().plus(properties.otp().ttl());
     PendingUserChange saved = pendingUserChangeRepository.save(
       PendingUserChange.builder()
         .userProfileId(profile.getId())
         .type(type)
         .payloadJson(writePayload(payload))
-        .otpHash(otpEncoder.encode(code))
-        .expiresAt(Instant.now().plus(properties.otp().ttl()))
+        .expiresAt(expiresAt)
         .build()
     );
 
-    // Delivery over the customer's preferred channel is the Notification Service's job (FR-29);
-    // until that hop exists the code is only echoed back when explicitly enabled for local demos.
     return new OtpChallengeResponse(
       saved.getId(),
       type,
-      maskEmail(profile.getEmail()),
+      TOTP_DELIVERY_TARGET,
       saved.getExpiresAt(),
-      "Enter the six digit code sent to your registered contact to confirm this change.",
-      properties.otp().exposeCode() ? code : null
+      TOTP_CHALLENGE_MESSAGE,
+      null
     );
   }
 
-  private void verifyOtp(PendingUserChange change, String submittedCode) {
+  private void verifyTotp(PendingUserChange change, String submittedCode) {
     if (change.isConfirmed()) {
       throw new ConflictException("Change request already confirmed");
     }
@@ -251,20 +378,16 @@ public class UserService {
       );
     }
     if (change.isExpired(Instant.now())) {
-      throw new OtpVerificationException("OTP challenge expired");
+      throw new OtpVerificationException("Verification request expired");
     }
-    if (!otpEncoder.matches(submittedCode, change.getOtpHash())) {
+    if (!totpClient.verify(change.getUserProfileId(), submittedCode)) {
       change.setFailedAttempts(change.getFailedAttempts() + 1);
       pendingUserChangeRepository.save(change);
       int remaining = Math.max(0, maxAttempts - change.getFailedAttempts());
       throw new OtpVerificationException(
-        "Invalid OTP code, " + remaining + " attempt(s) remaining"
+        "Invalid authenticator code, " + remaining + " attempt(s) remaining"
       );
     }
-  }
-
-  private String generateOtpCode() {
-    return "%06d".formatted(OTP_RANDOM.nextInt(OTP_BOUND));
   }
 
   // --------------------------------------------------------------------
@@ -297,12 +420,6 @@ public class UserService {
           profile,
           objectMapper.readValue(change.getPayloadJson(), DeviceActionRequest.class)
         );
-        case FREEZE_ACCOUNT -> applyStatus(
-          profile,
-          UserStatus.FROZEN,
-          objectMapper.readValue(change.getPayloadJson(), FreezeAccountRequest.class).reason()
-        );
-        case UNFREEZE_ACCOUNT -> applyStatus(profile, UserStatus.ACTIVE, null);
       }
     } catch (JsonProcessingException exception) {
       throw new IllegalStateException("Unable to read pending change payload", exception);
@@ -371,19 +488,8 @@ public class UserService {
     userDeviceRepository.save(device);
   }
 
-  private void applyStatus(UserProfile profile, UserStatus status, String reason) {
-    boolean freezing = status == UserStatus.FROZEN;
+  private void applyUserStatus(UserProfile profile, UserStatus status) {
     profile.setStatus(status);
-    profile.setFrozen(freezing);
-    if (freezing) {
-      if (profile.getFrozenAt() == null) {
-        profile.setFrozenAt(Instant.now());
-      }
-      profile.setFreezeReason(reason);
-    } else {
-      profile.setFrozenAt(null);
-      profile.setFreezeReason(null);
-    }
   }
 
   // --------------------------------------------------------------------
@@ -438,8 +544,6 @@ public class UserService {
       profile.getRole(),
       profile.getStatus(),
       profile.isIdVerified(),
-      profile.isFrozen(),
-      profile.getFreezeReason(),
       new NotificationPreferencesResponse(
         profile.isEmailNotifications(),
         profile.isSmsNotifications(),
@@ -489,8 +593,12 @@ public class UserService {
       case LINK_DEVICE -> "A new device sign-in request was recorded and is awaiting verification.";
       case TRUST_DEVICE -> "A new device was verified and linked to the account.";
       case REVOKE_DEVICE -> "A previously linked device was removed from the account.";
-      case FREEZE_ACCOUNT -> "An account freeze request was confirmed for customer protection.";
-      case UNFREEZE_ACCOUNT -> "The account was reactivated after successful OTP confirmation.";
+      case ADMIN_UPDATE_ROLE -> "The role on this account was changed by " +
+        profile.getFullName() +
+        " after OTP confirmation.";
+      case ADMIN_UPDATE_STATUS -> "The status of this account was changed by " +
+        profile.getFullName() +
+        " after OTP confirmation.";
     };
   }
 }

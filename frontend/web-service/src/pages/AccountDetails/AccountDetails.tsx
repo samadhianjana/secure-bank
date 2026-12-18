@@ -1,64 +1,56 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { Button, Flex, Typography, theme } from 'antd';
-import { LeftOutlined } from '@ant-design/icons';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { Button, Card, Divider, Empty, Flex, Spin, Tag, Typography, message, theme } from 'antd';
+import { LeftOutlined, CopyOutlined } from '@ant-design/icons';
 import accountsService, { type AccountDetail } from '../../api/accountsService';
-import { buildDemoAccountDetail } from '../../mocks/demoCustomer';
+import accountSelection from '../../api/accountSelection';
 
 const { Text, Title } = Typography;
-
 const NAVY = '#0B1B2B';
-
-const buildMockAccount = (id: string): AccountDetail => buildDemoAccountDetail(id);
-
-const formatBalance = (currency: string, value: number) =>
-  `${currency} ${new Intl.NumberFormat('en-US', { minimumFractionDigits: 2 }).format(value)}`;
-
-interface InfoRowProps {
-  label: string;
-  value: string;
-  valueColor?: string;
-  showDivider?: boolean;
-}
-
-const InfoRow: React.FC<InfoRowProps> = ({ label, value, valueColor, showDivider = true }) => {
-  const { token } = theme.useToken();
-
-  return (
-    <Flex
-      justify="space-between"
-      align="center"
-      style={{
-        padding: '18px 0',
-        borderBottom: showDivider ? `1px solid ${token.colorBorder}` : 'none',
-      }}
-    >
-      <Text style={{ fontSize: 15, color: token.colorTextSecondary }}>{label}</Text>
-      <Text style={{ fontSize: 16, fontWeight: 600, color: valueColor ?? token.colorText }}>
-        {value}
-      </Text>
-    </Flex>
-  );
-};
 
 const AccountDetails: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const { token } = theme.useToken();
+  const [messageApi, contextHolder] = message.useMessage();
   const navigate = useNavigate();
-  const accountId = id ?? 'acc-demo-primary';
-  const [account, setAccount] = useState<AccountDetail>(() => buildMockAccount(accountId));
+  const location = useLocation();
+  const accountId = id ?? '';
+  const [account, setAccount] = useState<AccountDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    setAccount(buildMockAccount(accountId));
+    const state = location.state as { otpSuccessMessage?: string } | null;
+    if (state?.otpSuccessMessage) {
+      messageApi.success(state.otpSuccessMessage);
+      window.history.replaceState({}, document.title);
+    }
+  }, [location.state, messageApi]);
 
+  useEffect(() => {
+    if (!accountId) {
+      setLoading(false);
+      return;
+    }
+
+    let cancelled = false;
     accountsService
       .getAccountById(accountId)
       .then((data) => {
-        if (!cancelled) setAccount(data);
+        if (!cancelled) {
+          accountSelection.setSelectedAccountId(data.id);
+          setAccount(data);
+          setError(null);
+        }
       })
       .catch(() => {
-        // Endpoint not available yet - fall back to the placeholder shown above.
+        if (!cancelled) {
+          setError('Account details unavailable');
+          setAccount(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
       });
 
     return () => {
@@ -66,75 +58,89 @@ const AccountDetails: React.FC = () => {
     };
   }, [accountId]);
 
-  const isActive = account.status === 'Active - Verified';
+  const copyToClipboard = (text: string, label: string) => {
+    navigator.clipboard.writeText(text);
+    messageApi.success(`${label} copied to clipboard`);
+  };
+
+  if (loading) {
+    return (
+      <Flex
+        justify="center"
+        align="center"
+        style={{ minHeight: '100vh', background: token.colorBgLayout }}
+      >
+        <Spin size="large" />
+      </Flex>
+    );
+  }
+
+  if (!account) {
+    return (
+      <div style={{ minHeight: '100vh', background: token.colorBgLayout, padding: '32px 20px' }}>
+        <Button
+          icon={<LeftOutlined />}
+          onClick={() => navigate('/dashboard')}
+          style={{ marginBottom: 20 }}
+        >
+          Back to Dashboard
+        </Button>
+        <Empty description={error || 'Account not found'} />
+      </div>
+    );
+  }
 
   return (
     <div style={{ minHeight: '100vh', background: token.colorBgLayout }}>
-      <div style={{ maxWidth: 480, margin: '0 auto', padding: '32px 20px 48px' }}>
-        <Flex align="center" gap={16} style={{ marginBottom: 28 }}>
-          <LeftOutlined
-            onClick={() => navigate('/dashboard')}
-            style={{ fontSize: 20, color: token.colorText, cursor: 'pointer' }}
-          />
-          <Title
-            level={3}
-            className="font-display"
-            style={{ margin: 0, color: token.colorText, fontWeight: 600 }}
-          >
-            {account.nickname}
+      {contextHolder}
+      <div style={{ maxWidth: 480, margin: '0 auto', padding: '32px 20px 112px' }}>
+        <Flex justify="space-between" align="center" style={{ marginBottom: 24 }}>
+          <Button shape="circle" icon={<LeftOutlined />} onClick={() => navigate('/dashboard')} />
+          <Title level={4} style={{ margin: 0 }}>
+            Account Details
           </Title>
+          <div style={{ width: 32 }} />
         </Flex>
 
-        <div
-          style={{
-            background: token.colorBgContainer,
-            borderRadius: 20,
-            border: `1px solid ${token.colorBorder}`,
-            padding: '24px 24px 20px',
-            marginBottom: 24,
-          }}
-        >
-          <Text style={{ fontSize: 14, color: token.colorTextSecondary }}>Available balance</Text>
-          <Text
-            className="font-mono"
-            style={{
-              display: 'block',
-              color: NAVY,
-              fontSize: 36,
-              fontWeight: 600,
-              margin: '10px 0 12px',
-            }}
-          >
-            {formatBalance(account.currency, account.balance)}
+        <Card style={{ background: NAVY, borderRadius: 20, color: '#FFF', marginBottom: 24 }}>
+          <Text style={{ color: 'rgba(255,255,255,0.7)', fontSize: 14 }}>
+            {account.nickname || account.accountTypeLabel || 'Account'}
           </Text>
-          <Text className="font-mono" style={{ fontSize: 14, color: token.colorTextTertiary }}>
-            Account - {account.accountNumber} - IFSC {account.ifscCode}
-          </Text>
-        </div>
+          <Title level={2} style={{ color: '#FFF', margin: '8px 0 16px' }}>
+            ${account.balance.toLocaleString('en-US', { minimumFractionDigits: 2 })}{' '}
+            {account.currency}
+          </Title>
+          <Flex justify="space-between" align="center">
+            <Text style={{ color: 'rgba(255,255,255,0.6)', fontFamily: 'monospace' }}>
+              {account.accountNumber}
+            </Text>
+            <Button
+              type="text"
+              icon={<CopyOutlined style={{ color: '#FFF' }} />}
+              onClick={() => copyToClipboard(account.accountNumber, 'Account Number')}
+            />
+          </Flex>
+        </Card>
 
-        <div
-          style={{
-            background: token.colorBgContainer,
-            borderRadius: 20,
-            border: `1px solid ${token.colorBorder}`,
-            padding: '4px 24px',
-            marginBottom: 24,
-          }}
-        >
-          <InfoRow label="Account type" value={account.accountTypeLabel} />
-          <InfoRow label="Opened on" value={account.openedOn} />
-          <InfoRow label="Home branch" value={account.homeBranch} />
-          <InfoRow
-            label="Status"
-            value={account.status}
-            valueColor={isActive ? token.colorPrimary : token.colorText}
-            showDivider={false}
-          />
-        </div>
-
-        <Button type="primary" size="large" block style={{ fontWeight: 600, height: 52 }}>
-          Download statement
-        </Button>
+        <Title level={5} style={{ marginBottom: 12 }}>
+          Account Information
+        </Title>
+        <Card style={{ borderRadius: 16, marginBottom: 24 }}>
+          <Flex justify="space-between" style={{ padding: '8px 0' }}>
+            <Text type="secondary">Status</Text>
+            <Tag color={account.status === 'ACTIVE' ? 'green' : 'red'}>{account.status}</Tag>
+          </Flex>
+          <Divider style={{ margin: '8px 0' }} />
+          <Flex justify="space-between" style={{ padding: '8px 0' }}>
+            <Text type="secondary">Product</Text>
+            <Text style={{ fontWeight: 600 }}>{account.accountTypeLabel || 'Savings'}</Text>
+          </Flex>
+          <Divider style={{ margin: '8px 0' }} />
+          <Flex justify="space-between" style={{ padding: '8px 0' }}>
+            <Text type="secondary">Currency</Text>
+            <Text style={{ fontWeight: 600 }}>{account.currency}</Text>
+          </Flex>
+        </Card>
       </div>
     </div>
   );
